@@ -1,5 +1,6 @@
 export interface Env {
 	DB: D1Database;
+	LIMITER?: RateLimit;
 	/** Discord application used for sign-in (OAuth2, scope "identify"). */
 	DISCORD_CLIENT_ID?: string;
 	DISCORD_CLIENT_SECRET?: string;
@@ -161,6 +162,16 @@ export function json(data: unknown, status = 200): Response {
 			"cache-control": "no-store",
 		},
 	});
+}
+
+export async function overLimit(
+	env: Env,
+	req: Request,
+	prefix: string,
+): Promise<boolean> {
+	if (!env.LIMITER) return false;
+	const ip = req.headers.get("cf-connecting-ip") ?? "local";
+	return !(await env.LIMITER.limit({ key: `${prefix}:${ip}` })).success;
 }
 
 export const publicOrigin = (env: Env, req: Request) =>

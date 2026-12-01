@@ -549,15 +549,53 @@ try {
 	ok(
 		"the web UI can open an account for a Discord id, to copy a save into before the game has signed in",
 	);
+	const revoke = (discordId, key = "test-key") =>
+		fetch(`${BASE}/bind/revoke`, {
+			method: "POST",
+			headers: {
+				authorization: `Bearer ${key}`,
+				"content-type": "application/json",
+			},
+			body: JSON.stringify({ discordId }),
+		});
+	const erin = await signIn(`8000${run}`);
+	assert.equal((await revoke(`8000${run}`, "wrong")).status, 401);
+	assert.equal((await revoke("not-an-id")).status, 400);
+	assert.equal((await revoke(`9000${run}`)).status, 404);
+	const renewed = await (await revoke(`8000${run}`)).json();
+	assert.match(renewed.sessionToken, /^CS[a-z0-9]{23}$/);
+	assert.notEqual(renewed.sessionToken, erin.user.sessionToken);
+	assert.equal(
+		(await lc("GET", "users/me", { session: erin.user.sessionToken })).status,
+		404,
+	);
+	assert.equal(
+		(await lc("GET", "users/me", { session: renewed.sessionToken })).json
+			.objectId,
+		erin.user.objectId,
+	);
+	assert.equal((await refresh(erin.token.access_token)).status, 400);
+	assert.equal((await profile(erin.token)).status, 401);
+	ok(
+		"the web UI can sign a player's devices out: a new session, and the game's logins end",
+	);
 
 	// --- later sync: new file, update the same row, delete the old file
 	const v2 = crypto.randomBytes(16000);
 	const f2 = await uploadFile(session, uid, v2);
-	const updated = await lc("PUT", `gamesaves/${saveId}`, {
+	const updated = await lc("PUT", `gamesaves/${saveId}?fetchWhenSave=true`, {
 		session,
 		body: { summary: "BQYHCA==", gameFile: ptr("_File", f2.objectId) },
 	});
 	assert.equal(updated.status, 200);
+	assert.deepEqual(
+		[
+			updated.json.summary,
+			updated.json.gameFile.objectId,
+			updated.json.gameFile.url,
+		],
+		["BQYHCA==", f2.objectId, f2.url],
+	);
 	assert.equal(
 		(await lc("DELETE", `files/${f1.objectId}`, { session })).status,
 		200,
@@ -710,6 +748,36 @@ try {
 	);
 	ok("batch, date, unknown endpoints, TapTap web app calls");
 
+	assert.equal((await fetch(`${BASE}/f/%E0%A4%A/x`)).status, 404);
+	const undecodable = await lc("GET", "classes/%E0%A4%A", { session });
+	assert.deepEqual([undecodable.status, undecodable.json.code], [400, 107]);
+	const notAForm = await fetch(`${BASE}/auth/confirm`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: "{}",
+	});
+	assert.equal(notAForm.status, 410);
+	const oddBatch = await lc("POST", "batch", {
+		session,
+		body: {
+			requests: [
+				{ method: "GET", path: "http://[" },
+				{ method: "GET", path: "/1.1/classes/%E0%A4%A" },
+				{ method: "GET", path: `/1.1/classes/_GameSave/${saveId}` },
+			],
+		},
+	});
+	assert.deepEqual(
+		[
+			oddBatch.status,
+			oddBatch.json[0].error.code,
+			oddBatch.json[1].error.code,
+			oddBatch.json[2].success.objectId,
+		],
+		[200, 107, 107, saveId],
+	);
+	ok("malformed paths, forms and batch entries are refused, not failed on");
+
 	// --- one backup: the file before the current one stays, older ones go with the save write that replaces them
 	const bobId = b.user.objectId;
 	const [old, mid, cur] = [
@@ -718,7 +786,7 @@ try {
 		crypto.randomBytes(3200),
 	];
 	const fOld = await uploadFile(bs, bobId, old);
-	const bobSave = await lc("POST", "classes/_GameSave", {
+	const bobSave = await lc("POST", "classes/_GameSave?fetchWhenSave=true", {
 		session: bs,
 		body: {
 			name: "save",
@@ -727,6 +795,7 @@ try {
 		},
 	});
 	assert.equal(bobSave.status, 201);
+	assert.equal(bobSave.json.gameFile.url, fOld.url);
 	const fMid = await uploadFile(bs, bobId, mid);
 	assert.equal(
 		(
@@ -784,6 +853,95 @@ try {
 		"one file's key does not open another",
 	);
 	assert.equal((await fetch(`${BASE}/f/${fCur.objectId}`)).status, 404);
+	const wrongKey = fCur.url.replace(/\/[0-9a-f]{32}\//, `/${"0".repeat(32)}/`);
+	assert.notEqual(wrongKey, fCur.url);
+	assert.deepEqual(
+		[
+			(await fetch(wrongKey)).status,
+			(await fetch(wrongKey, { method: "HEAD" })).status,
+			(await fetch(fCur.url, { method: "HEAD" })).status,
+		],
+		[404, 404, 200],
+	);
+	ok("a file opens with its own key only");
+
+	const carol = (await (await open("6000" + run, "Carol")).json()).sessionToken;
+	const carolId = (await lc("GET", "users/me", { session: carol })).json
+		.objectId;
+	const [cOne, cTwo, cThree] = [
+		crypto.randomBytes(2000),
+		crypto.randomBytes(2100),
+		crypto.randomBytes(2200),
+	];
+	const g1 = await uploadFile(carol, carolId, cOne);
+	const carolSave = await lc("POST", "classes/_GameSave", {
+		session: carol,
+		body: { name: "save", gameFile: ptr("_File", g1.objectId) },
+	});
+	assert.equal(carolSave.status, 201);
+	const pointCarolAt = async (f) =>
+		(
+			await lc("PUT", `classes/_GameSave/${carolSave.json.objectId}`, {
+				session: carol,
+				body: { gameFile: ptr("_File", f.objectId) },
+			})
+		).status;
+	const g2 = await uploadFile(carol, carolId, cTwo);
+	assert.equal(await pointCarolAt(g2), 200);
+	const abandoned = await lc("POST", "fileTokens", {
+		session: carol,
+		body: { name: ".save", metaData: { size: 10 } },
+	});
+	assert.equal(abandoned.status, 201);
+	await sleep(1300);
+	const g3 = await uploadFile(carol, carolId, cThree);
+	assert.equal(await pointCarolAt(g3), 200);
+	assert.ok(
+		Buffer.from(await (await fetch(g2.url)).arrayBuffer()).equals(cTwo),
+		"the backup is the last uploaded file, not an upload that never finished",
+	);
+	const settled = (await fetch(g1.url)).status === 404;
+	if (settled) {
+		assert.equal(
+			(
+				await fetch(abandoned.json.upload_url, {
+					method: "PUT",
+					body: Buffer.from("late"),
+				})
+			).status,
+			404,
+			"the upload that never finished is trimmed",
+		);
+		ok(
+			"an upload that never finished does not take the backup's place, and is trimmed",
+		);
+	} else {
+		console.log(
+			"skip abandoned uploads being trimmed (start the Worker with --var BACKUP_SETTLE_SECONDS:1)",
+		);
+	}
+
+	const dave = (await (await open("7000" + run, "Dave")).json()).sessionToken;
+	const daveToken = () =>
+		lc("POST", "fileTokens", {
+			session: dave,
+			body: { name: ".save", metaData: { size: 10 } },
+		});
+	for (let i = 0; i < 50; i++) assert.equal((await daveToken()).status, 201);
+	if (settled) {
+		await sleep(1300);
+		assert.equal(
+			(await daveToken()).status,
+			201,
+			"uploads that never finished do not hold the file quota",
+		);
+		ok("a player whose uploads all failed is not locked out of uploading");
+	} else {
+		assert.equal((await daveToken()).json.code, 119);
+		console.log(
+			"skip the file quota freeing up (start the Worker with --var BACKUP_SETTLE_SECONDS:1)",
+		);
+	}
 
 	// --- the relay's bookkeeping. Only against a local Worker: it rewrites the relay's record.
 	if (/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(BASE + "/")) {
@@ -925,6 +1083,7 @@ try {
 			"the web UI's key is not the relay's",
 		);
 		assert.equal((await peers("wrong")).status, 401);
+		assert.equal((await fetch(`${BASE}/relay/peers`)).status, 401);
 		const running = (await (await peers()).json()).peers;
 		assert.ok(
 			running.some(
@@ -965,6 +1124,26 @@ try {
 				"skip relay: tunnels ending (start the Worker with --var RELAY_LEASE_MINUTES:0.1)",
 			);
 		}
+	}
+
+	if (/^http:\/\/(127\.0\.0\.1|localhost)[:/]/.test(BASE + "/")) {
+		const client = `2001:db8::${crypto.randomInt(1, 65536).toString(16)}:${crypto.randomInt(1, 65536).toString(16)}`;
+		let limited;
+		for (let i = 0; i < 125 && limited === undefined; i++) {
+			const res = await fetch(`${BASE}/authorize`, {
+				headers: { "cf-connecting-ip": client },
+			});
+			const text = await res.text();
+			if (res.status === 429) limited = text;
+			else assert.equal(res.status, 200);
+		}
+		assert.match(limited ?? "", /Too many sign-in attempts/);
+		assert.equal(
+			(await fetch(`${BASE}/authorize`)).status,
+			200,
+			"another client is not held up",
+		);
+		ok("opening the sign-in page is rate limited per client");
 	}
 
 	console.log("\nall checks passed against " + BASE);

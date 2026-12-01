@@ -5,6 +5,7 @@ import {
 	isoNow,
 	json,
 	newObjectId,
+	newSessionToken,
 	publicOrigin,
 	randHex,
 	readCapped,
@@ -12,7 +13,6 @@ import {
 	type Env,
 	type FileRow,
 	type SaveRow,
-	type TokenRow,
 	type UserRow,
 } from "./util";
 
@@ -60,6 +60,7 @@ const err = (status: number, code: number, error: string): LcResult => ({
 	body: { code, error },
 });
 const notFound = () => err(404, 101, "Object not found.");
+const malformedPath = () => err(400, 107, "Malformed path.");
 const ptr = (className: string, objectId: string) => ({
 	__type: "Pointer",
 	className,
@@ -138,11 +139,6 @@ const filesOf = (c: Authed) =>
 		`SELECT ${FILE_COLS} FROM files WHERE user_id = ? AND uploaded = 1`,
 	).bind(c.user.id);
 
-async function uploadedFiles(c: Authed): Promise<Map<string, FileRow>> {
-	const rows = await filesOf(c).all<FileRow>();
-	return new Map(rows.results.map((f) => [f.id, f]));
-}
-
 // ---------------------------------------------------------------- users
 
 /** POST /1.1/users with authData.taptap: what TDSUser.LoginWithTapTap() sends after the SDK login. */
@@ -152,14 +148,12 @@ async function loginWithAuthData(c: Ctx, body: Json): Promise<LcResult> {
 	if (!t || typeof t.kid !== "string" || typeof t.mac_key !== "string")
 		return invalid();
 	// Real TDS validates the token with TapTap; here it must be one this server issued.
-	const tok = await c.env.DB.prepare("SELECT * FROM tap_tokens WHERE kid = ?")
+	const user = await c.env.DB.prepare(
+		"SELECT tap_tokens.mac_key, users.* FROM tap_tokens JOIN users ON users.id = tap_tokens.user_id WHERE tap_tokens.kid = ?",
+	)
 		.bind(t.kid)
-		.first<TokenRow>();
-	if (!tok || !safeEqual(tok.mac_key, t.mac_key)) return invalid();
-	const user = await c.env.DB.prepare("SELECT * FROM users WHERE id = ?")
-		.bind(tok.user_id)
-		.first<UserRow>();
-	if (!user) return invalid();
+		.first<UserRow & { mac_key: string }>();
+	if (!user || !safeEqual(user.mac_key, t.mac_key)) return invalid();
 	return ok(userJson(user, true, { taptap: t }));
 }
 
@@ -259,22 +253,24 @@ async function createFileToken(c: Authed, { body }: Args): Promise<LcResult> {
 		updated_at: at,
 	};
 	// The quota is checked by the insert itself: one statement instead of a count and an insert.
-	const made = await c.env.DB.prepare(
+	const insert = c.env.DB.prepare(
 		"INSERT INTO files (id, user_id, key, name, mime_type, meta, upload_token, created_at, updated_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8 WHERE (SELECT COUNT(*) FROM files WHERE user_id = ?2) < ?9",
-	)
-		.bind(
-			f.id,
-			f.user_id,
-			f.key,
-			f.name,
-			f.mime_type,
-			f.meta,
-			f.upload_token,
-			at,
-			MAX_FILES,
-		)
-		.run();
-	if (!made.meta.changes) return err(403, 119, "File quota reached.");
+	).bind(
+		f.id,
+		f.user_id,
+		f.key,
+		f.name,
+		f.mime_type,
+		f.meta,
+		f.upload_token,
+		at,
+		MAX_FILES,
+	);
+	let made = (await insert.run()).meta.changes;
+	if (!made)
+		made = (await c.env.DB.batch([prune(c.env, c.user.id), insert]))[1].meta
+			.changes;
+	if (!made) return err(403, 119, "File quota reached.");
 	// provider "s3" selects the SDK's simplest uploader: a single PUT of the bytes to upload_url.
 	// The token names the file by id, so that an upload finds its row by primary key.
 	const token = `${f.id}.${f.upload_token}`;
@@ -407,6 +403,42 @@ export async function sessionFor(
 	return json({ sessionToken: user.session_token });
 }
 
+export async function revokeSession(req: Request, env: Env): Promise<Response> {
+	if (
+		!env.WEBUI_BIND_KEY ||
+		!safeEqual(
+			req.headers.get("authorization") ?? "",
+			`Bearer ${env.WEBUI_BIND_KEY}`,
+		)
+	)
+		return json({ code: "unauthorized" }, 401);
+	const body = (await req.json().catch(() => null)) as {
+		discordId?: unknown;
+	} | null;
+	const discordId = typeof body?.discordId === "string" ? body.discordId : "";
+	if (!/^\d{5,25}$/.test(discordId)) return json({ code: "bad_request" }, 400);
+	const fresh = newSessionToken();
+	const owner = "(SELECT id FROM users WHERE discord_id = ?)";
+	const [before, renewed] = await env.DB.batch<{ session_token: string }>([
+		env.DB.prepare("SELECT session_token FROM users WHERE discord_id = ?").bind(
+			discordId,
+		),
+		env.DB.prepare(
+			"UPDATE users SET session_token = ?, updated_at = ? WHERE discord_id = ?",
+		).bind(fresh, isoNow(), discordId),
+		env.DB.prepare(`DELETE FROM tap_tokens WHERE user_id = ${owner}`).bind(
+			discordId,
+		),
+		env.DB.prepare(`DELETE FROM auth_codes WHERE user_id = ${owner}`).bind(
+			discordId,
+		),
+	]);
+	if (!renewed.meta.changes) return json({ code: "no_account" }, 404);
+	const old = before.results[0]?.session_token;
+	if (old) sessions.delete(old);
+	return json({ sessionToken: fresh });
+}
+
 /** How many replaced save files a player keeps as backups. */
 function keepHistory(env: Env): number {
 	const n = Number(env.KEEP_HISTORY ?? 1);
@@ -419,7 +451,7 @@ const REFERENCED =
 
 /**
  * One statement that deletes a player's files no save points at, beyond the newest
- * KEEP_HISTORY of them: the backups. It goes in the same batch as the save write, so trimming
+ * KEEP_HISTORY uploaded ones: the backups. It goes in the same batch as the save write, so trimming
  * costs no round trip of its own. A file not yet ten minutes old is left alone: an upload on
  * its way to being attached to a save looks unreferenced too.
  */
@@ -429,7 +461,7 @@ function prune(env: Env, userId: string): D1PreparedStatement {
 			? Number(env.BACKUP_SETTLE_SECONDS)
 			: 600;
 	return env.DB.prepare(
-		`DELETE FROM files WHERE user_id = ?1 AND created_at < ?2 AND id NOT IN (${REFERENCED}) AND id NOT IN (SELECT f.id FROM files f WHERE f.user_id = ?1 AND f.id NOT IN (${REFERENCED}) ORDER BY f.created_at DESC LIMIT ?3)`,
+		`DELETE FROM files WHERE user_id = ?1 AND created_at < ?2 AND id NOT IN (${REFERENCED}) AND id NOT IN (SELECT f.id FROM files f WHERE f.user_id = ?1 AND f.uploaded = 1 AND f.id NOT IN (${REFERENCED}) ORDER BY f.created_at DESC LIMIT ?3)`,
 	).bind(
 		userId,
 		new Date(Date.now() - settle * 1000).toISOString(),
@@ -471,25 +503,29 @@ export async function upload(
 export async function download(
 	req: Request,
 	env: Env,
-	path: string,
+	raw: string,
 ): Promise<Response> {
 	const head = req.method === "HEAD";
+	let path: string;
+	try {
+		path = decodeURIComponent(raw);
+	} catch {
+		return new Response("Not found", { status: 404 });
+	}
 	const cut = path.indexOf("/");
 	const f =
 		cut > 0
 			? await env.DB.prepare(
-					`SELECT key, mime_type, size${head ? "" : ", content"} FROM files WHERE id = ? AND uploaded = 1`,
+					`SELECT mime_type, size${head ? "" : ", content"} FROM files WHERE id = ? AND key = ? AND uploaded = 1`,
 				)
-					.bind(path.slice(0, cut))
+					.bind(path.slice(0, cut), path.slice(cut + 1))
 					.first<{
-						key: string;
 						mime_type: string;
 						size: number;
 						content?: ArrayBuffer | number[];
 					}>()
 			: null;
-	if (!f || !safeEqual(f.key, path.slice(cut + 1)))
-		return new Response("Not found", { status: 404 });
+	if (!f) return new Response("Not found", { status: 404 });
 	const headers = {
 		"content-type": f.mime_type,
 		"content-length": String(f.size),
@@ -623,16 +659,18 @@ async function createSave(c: Authed, { q, body }: Args): Promise<LcResult> {
 		created_at: at,
 		updated_at: at,
 	};
-	await c.env.DB.batch([
+	const whole = q.get("fetchWhenSave") === "true";
+	const done = await c.env.DB.batch<FileRow>([
 		c.env.DB.prepare(
 			"INSERT INTO game_saves (id, user_id, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
 		).bind(row.id, row.user_id, row.data, at, at),
 		prune(c.env, c.user.id),
+		...(whole ? [filesOf(c)] : []),
 	]);
 	c.exec.waitUntil(notifyWebui(c.env, c.user));
 	return ok(
-		q.get("fetchWhenSave") === "true"
-			? saveJson(row, await uploadedFiles(c), c.origin)
+		whole
+			? saveJson(row, new Map(done[2].results.map((f) => [f.id, f])), c.origin)
 			: { objectId: row.id, createdAt: at },
 		201,
 	);
@@ -679,16 +717,22 @@ async function updateSave(c: Authed, { id, q, body }: Args): Promise<LcResult> {
 		updated_at: isoNow(),
 	};
 	// The write, and the trim of the file it replaced, in one step.
-	await c.env.DB.batch([
+	const whole = q.get("fetchWhenSave") === "true";
+	const done = await c.env.DB.batch<FileRow>([
 		c.env.DB.prepare(
 			"UPDATE game_saves SET data = ?, updated_at = ? WHERE id = ?",
 		).bind(fresh.data, fresh.updated_at, id),
 		prune(c.env, c.user.id),
+		...(whole ? [filesOf(c)] : []),
 	]);
 	c.exec.waitUntil(notifyWebui(c.env, c.user));
 	return ok(
-		q.get("fetchWhenSave") === "true"
-			? saveJson(fresh, await uploadedFiles(c), c.origin)
+		whole
+			? saveJson(
+					fresh,
+					new Map(done[2].results.map((f) => [f.id, f])),
+					c.origin,
+				)
 			: { objectId: id, updatedAt: fresh.updated_at },
 	);
 }
@@ -729,7 +773,12 @@ async function dispatch(
 	q: URLSearchParams,
 	body: Json,
 ): Promise<LcResult | null> {
-	const seg = path.split("/").filter(Boolean).map(decodeURIComponent);
+	let seg: string[];
+	try {
+		seg = path.split("/").filter(Boolean).map(decodeURIComponent);
+	} catch {
+		return malformedPath();
+	}
 	// Users, files and saves are reachable both by their own paths and as classes; clients use either.
 	if (seg[0] === "users" && seg[1] && seg[1] !== "me")
 		seg.splice(0, 1, "classes", "_User");
@@ -766,10 +815,11 @@ async function batch(c: Ctx, body: Json): Promise<LcResult> {
 		return err(400, 107, "Malformed batch.");
 	const out: unknown[] = [];
 	for (const r of body.requests) {
-		const u = new URL(String(r?.path ?? ""), "http://batch");
-		const path = u.pathname.replace(/^\/1\.1\//, "");
-		const res =
-			path === "batch"
+		const u = URL.parse(String(r?.path ?? ""), "http://batch");
+		const path = u?.pathname.replace(/^\/1\.1\//, "") ?? "";
+		const res = !u
+			? malformedPath()
+			: path === "batch"
 				? null
 				: await dispatch(
 						c,

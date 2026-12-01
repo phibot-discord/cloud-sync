@@ -8,7 +8,7 @@ import * as discord from "./discord";
 import * as lc from "./leancloud";
 import * as relay from "./relay";
 import * as tap from "./taptap";
-import { isoNow, json, type Env } from "./util";
+import { isoNow, json, overLimit, type Env } from "./util";
 
 /** The relay names the host the game was really calling in this header. */
 const ORIGINAL_HOST = "x-phi-original-host";
@@ -27,21 +27,23 @@ const fromGame = (req: Request, url: URL) =>
 /** Records a request from the game that nothing here answers, so gaps show up when it is pointed at this. */
 async function logUnknown(env: Env, req: Request, url: URL): Promise<void> {
 	console.warn("unhandled request", req.method, url.pathname);
-	await env.DB.batch([
-		env.DB.prepare(
-			"INSERT INTO unknown_requests (ts, method, host, path, query, ua) VALUES (?, ?, ?, ?, ?, ?)",
-		).bind(
+	if (await overLimit(env, req, "log")) return;
+	const made = await env.DB.prepare(
+		"INSERT INTO unknown_requests (ts, method, host, path, query, ua) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+	)
+		.bind(
 			isoNow(),
 			req.method,
 			(req.headers.get(ORIGINAL_HOST) ?? url.hostname).slice(0, 100),
 			url.pathname.slice(0, 300),
 			[...url.searchParams.keys()].join(",").slice(0, 300),
 			(req.headers.get("user-agent") ?? "").slice(0, 200),
-		),
-		env.DB.prepare(
-			"DELETE FROM unknown_requests WHERE id <= (SELECT MAX(id) - 500 FROM unknown_requests)",
-		),
-	]);
+		)
+		.first<{ id: number }>();
+	if (made && made.id % 50 === 0)
+		await env.DB.prepare("DELETE FROM unknown_requests WHERE id <= ?")
+			.bind(made.id - 500)
+			.run();
 }
 
 const TRACED = /^\/(1\.1\/(?!date$)|f\/|_upload\/|oauth2\/|account\/)/;
@@ -91,6 +93,7 @@ async function trace(
 		);
 	}
 	const note = notes.join(" | ").slice(0, 300);
+	if (await overLimit(env, req, "log")) return;
 	const path = url.pathname.replace(
 		/^\/(f|_upload)\/.*?([^/]{0,6})(\/[^/]*)?$/,
 		"/$1/…$2$3",
@@ -170,6 +173,8 @@ async function route(
 	if (path.startsWith("/api/")) return tap.webAppApi();
 	if (path === "/bind/account" && method === "POST")
 		return lc.accountSession(req, env);
+	if (path === "/bind/revoke" && method === "POST")
+		return lc.revokeSession(req, env);
 	if (path === "/oauth2/v1/token" && method === "POST")
 		return tap.token(req, env);
 	if (path === "/account/profile/v1" && read)
@@ -179,7 +184,7 @@ async function route(
 	if (path.startsWith("/_upload/") && method === "PUT")
 		return lc.upload(req, env, path.slice("/_upload/".length));
 	if (path.startsWith("/f/") && read)
-		return lc.download(req, env, decodeURIComponent(path.slice("/f/".length)));
+		return lc.download(req, env, path.slice("/f/".length));
 	if (path === "/favicon.ico" && read)
 		return new Response(null, { status: 204 });
 	if (path === "/" && read)

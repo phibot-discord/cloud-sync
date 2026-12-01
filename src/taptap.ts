@@ -12,6 +12,7 @@ import {
 	hmacSha1B64,
 	isoNow,
 	json,
+	overLimit,
 	publicOrigin,
 	randString,
 	safeEqual,
@@ -49,6 +50,12 @@ export async function authorizePage(
 			"Sign-in is not set up yet",
 			"This server has no Discord application configured.",
 			503,
+		);
+	if (await overLimit(env, req, "login"))
+		return messagePage(
+			"Too many sign-in attempts",
+			"Wait a minute and try again.",
+			429,
 		);
 	const q = url.searchParams;
 	const login = await createLogin(env, {
@@ -135,9 +142,7 @@ export async function token(req: Request, env: Env): Promise<Response> {
 	// The SDK's token validity check. A token this server never issued (for example a real
 	// TapTap one left on the device) is reported invalid, which makes the SDK ask for a new login.
 	if (grant === "refresh_token") {
-		const t = await env.DB.prepare(
-			"SELECT * FROM tap_tokens WHERE access_token = ?",
-		)
+		const t = await env.DB.prepare("SELECT * FROM tap_tokens WHERE kid = ?")
 			.bind(form.get("token") ?? "")
 			.first<TokenRow>();
 		return t
@@ -181,9 +186,14 @@ export async function profile(
 ): Promise<Response> {
 	const mac = parseMac(req.headers.get("authorization"));
 	if (!mac) return tapErr(401, "access_denied", "Missing MAC authorization.");
-	const t = await env.DB.prepare("SELECT * FROM tap_tokens WHERE kid = ?")
+	const t = await env.DB.prepare(
+		"SELECT tap_tokens.mac_key, users.openid, users.unionid, users.nickname, users.discord_name FROM tap_tokens JOIN users ON users.id = tap_tokens.user_id WHERE tap_tokens.kid = ?",
+	)
 		.bind(mac.id)
-		.first<TokenRow>();
+		.first<
+			Pick<TokenRow, "mac_key"> &
+				Pick<UserRow, "openid" | "unionid" | "nickname" | "discord_name">
+		>();
 	if (!t) return tapErr(401, "access_denied", "Unknown token.");
 	if (!(await macVerifies(req, url, mac, t.mac_key))) {
 		console.warn("profile: MAC signature did not verify", {
@@ -192,14 +202,10 @@ export async function profile(
 		if (env.STRICT_MAC === "1")
 			return tapErr(401, "access_denied", "Bad MAC signature.");
 	}
-	const user = await env.DB.prepare("SELECT * FROM users WHERE id = ?")
-		.bind(t.user_id)
-		.first<UserRow>();
-	if (!user) return tapErr(401, "access_denied", "Unknown token.");
-	const ids = { openid: user.openid, unionid: user.unionid };
+	const ids = { openid: t.openid, unionid: t.unionid };
 	return tapOk(
 		basicOnly
 			? ids
-			: { name: user.nickname || user.discord_name, avatar: "", ...ids },
+			: { name: t.nickname || t.discord_name, avatar: "", ...ids },
 	);
 }

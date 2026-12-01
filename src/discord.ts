@@ -70,20 +70,27 @@ export async function createLogin(
 		user_id: null,
 		expires_at: unixNow() + LOGIN_TTL_SECONDS,
 	};
-	await env.DB.batch([
-		env.DB.prepare("DELETE FROM logins WHERE expires_at <= ?").bind(unixNow()),
-		env.DB.prepare(
-			"INSERT INTO logins (id, poll_key, user_code, sdk_state, code_challenge, for_game, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-		).bind(
-			login.id,
-			login.poll_key,
-			login.user_code,
-			login.sdk_state,
-			login.code_challenge,
-			login.for_game,
-			login.expires_at,
-		),
-	]);
+	const insert = env.DB.prepare(
+		"INSERT INTO logins (id, poll_key, user_code, sdk_state, code_challenge, for_game, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+	).bind(
+		login.id,
+		login.poll_key,
+		login.user_code,
+		login.sdk_state,
+		login.code_challenge,
+		login.for_game,
+		login.expires_at,
+	);
+	await env.DB.batch(
+		Math.random() < 1 / 16
+			? [
+					env.DB.prepare("DELETE FROM logins WHERE expires_at <= ?").bind(
+						unixNow(),
+					),
+					insert,
+				]
+			: [insert],
+	);
 	return login;
 }
 
@@ -268,7 +275,8 @@ export async function callback(
 
 /** POST /auth/confirm: the Continue / Cancel choice from the confirmation page. */
 export async function confirm(req: Request, env: Env): Promise<Response> {
-	const form = await req.formData();
+	const form = await req.formData().catch(() => null);
+	if (!form) return expired();
 	const login = await liveLogin(env, String(form.get("id") ?? ""));
 	if (
 		!login ||
@@ -298,7 +306,11 @@ export async function confirm(req: Request, env: Env): Promise<Response> {
 
 /** GET /auth/poll: what the waiting login screen asks every couple of seconds. An outcome is handed out once. */
 export async function poll(env: Env, url: URL): Promise<Response> {
-	const login = await liveLogin(env, url.searchParams.get("id"));
+	const login = await env.DB.prepare(
+		"SELECT logins.*, users.discord_name FROM logins LEFT JOIN users ON users.id = logins.user_id WHERE logins.id = ? AND logins.expires_at > ?",
+	)
+		.bind(url.searchParams.get("id") ?? "", unixNow())
+		.first<LoginRow & { discord_name: string | null }>();
 	if (!login || !safeEqual(url.searchParams.get("key") ?? "", login.poll_key))
 		return json({ status: "expired" });
 	if (login.status === "pending" || login.status === "authenticated")
@@ -319,12 +331,9 @@ export async function poll(env: Env, url: URL): Promise<Response> {
 				: {}),
 		});
 	}
-	const user = await env.DB.prepare("SELECT * FROM users WHERE id = ?")
-		.bind(login.user_id)
-		.first<UserRow>();
-	if (!user) return json({ status: "expired" });
+	if (login.discord_name === null) return json({ status: "expired" });
 	if (!login.for_game)
-		return json({ status: "approved", name: user.discord_name });
+		return json({ status: "approved", name: login.discord_name });
 
 	const code = randHex(24);
 	await env.DB.batch([
@@ -333,7 +342,7 @@ export async function poll(env: Env, url: URL): Promise<Response> {
 		),
 		env.DB.prepare(
 			"INSERT INTO auth_codes (code, user_id, code_challenge, expires_at) VALUES (?, ?, ?, ?)",
-		).bind(code, user.id, login.code_challenge, unixNow() + 300),
+		).bind(code, login.user_id, login.code_challenge, unixNow() + 300),
 	]);
 	return json({
 		status: "approved",

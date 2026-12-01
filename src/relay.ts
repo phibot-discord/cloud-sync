@@ -58,17 +58,11 @@ function isService(req: Request, env: Env): boolean {
 
 /** The relay identifies itself with a key of its own, of which it published the hash. The
  * server it runs on then holds nothing that can bind accounts or read anyone's profile. */
-async function relayKeyFits(
-	req: Request,
-	keyHash: string | null | undefined,
-): Promise<boolean> {
+async function relayKeyHash(req: Request): Promise<string | null> {
 	const sent = /^Bearer (.+)$/.exec(
 		req.headers.get("authorization") ?? "",
 	)?.[1];
-	return (
-		Boolean(sent && keyHash) &&
-		safeEqual(await sha256Hex(sent ?? ""), keyHash ?? "")
-	);
+	return sent ? sha256Hex(sent) : null;
 }
 
 const refuse = (status: number, code: string) => json({ code }, status);
@@ -177,6 +171,7 @@ async function publish(req: Request, env: Env): Promise<Response> {
 	)
 		.bind(host, port, serverKey, caCert, keyHash, now)
 		.run();
+	ca = { cert: caCert, at: Date.now() };
 	const running = await env.DB.prepare(
 		"SELECT COUNT(*) AS n FROM relay_tunnels WHERE expires_at > ?",
 	)
@@ -270,39 +265,41 @@ async function addDevice(req: Request, env: Env): Promise<Response> {
 
 /** GET /relay/peers, from the relay: the public key of every tunnel that is running, and how long it has left. */
 async function peers(req: Request, env: Env): Promise<Response> {
+	const keyHash = await relayKeyHash(req);
+	if (!keyHash) return refuse(401, "unauthorized");
 	const now = Date.now();
 	// Who is asking and what they are asking for, read together: the relay asks often.
-	const [relay, rows] = await env.DB.batch<
-		{ key_hash: string | null } | { public_key: string; expires_at: string }
-	>([
-		env.DB.prepare("SELECT key_hash FROM relay WHERE id = 1"),
-		env.DB.prepare(
-			"SELECT public_key, expires_at FROM relay_tunnels WHERE expires_at > ?",
-		).bind(new Date(now).toISOString()),
-	]);
-	if (
-		!(await relayKeyFits(
-			req,
-			(relay.results[0] as { key_hash: string | null } | undefined)?.key_hash,
-		))
-	)
-		return refuse(401, "unauthorized");
-	return json({
-		peers: (rows.results as { public_key: string; expires_at: string }[]).map(
-			(t) => ({
-				publicKey: t.public_key,
-				secondsLeft: (Date.parse(t.expires_at) - now) / 1000,
-			}),
+	const [relay, rows] = await env.DB.batch<{
+		public_key: string;
+		expires_at: string;
+	}>([
+		env.DB.prepare("SELECT 1 FROM relay WHERE id = 1 AND key_hash = ?").bind(
+			keyHash,
 		),
+		env.DB.prepare(
+			"SELECT public_key, expires_at FROM relay_tunnels WHERE expires_at > ? AND EXISTS (SELECT 1 FROM relay WHERE id = 1 AND key_hash = ?)",
+		).bind(new Date(now).toISOString(), keyHash),
+	]);
+	if (!relay.results.length) return refuse(401, "unauthorized");
+	return json({
+		peers: rows.results.map((t) => ({
+			publicKey: t.public_key,
+			secondsLeft: (Date.parse(t.expires_at) - now) / 1000,
+		})),
 	});
 }
 
+let ca: { cert: string; at: number } | null = null;
+
 async function caCertificate(env: Env): Promise<Response> {
-	const relay = await env.DB.prepare(
-		"SELECT ca_cert FROM relay WHERE id = 1",
-	).first<{ ca_cert: string }>();
-	if (!relay) return new Response("No relay is set up.\n", { status: 404 });
-	return new Response(relay.ca_cert + "\n", {
+	if (!ca || Date.now() - ca.at >= 300_000) {
+		const relay = await env.DB.prepare(
+			"SELECT ca_cert FROM relay WHERE id = 1",
+		).first<{ ca_cert: string }>();
+		if (!relay) return new Response("No relay is set up.\n", { status: 404 });
+		ca = { cert: relay.ca_cert, at: Date.now() };
+	}
+	return new Response(ca.cert + "\n", {
 		headers: {
 			"content-type": "application/x-x509-ca-cert",
 			"content-disposition": 'attachment; filename="phibot-save-ca.crt"',
