@@ -1,0 +1,30 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "phigros-cloud-sync",
+	"main": "src/index.ts",
+	"compatibility_date": "2026-01-01",
+	"observability": { "enabled": true },
+	"routes": [{ "pattern": "save.phibot.dev", "custom_domain": true }],
+	// Kept on next to the custom domain; defining routes would otherwise turn it off.
+	"workers_dev": true,
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "phigros-cloud-sync",
+			"database_id": "10119b55-6e39-4d32-bca6-ca2c3aa90218",
+			"migrations_dir": "migrations"
+		}
+	],
+	// Secrets (wrangler secret put): DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, WEBUI_BIND_KEY.
+	"vars": {
+		// "open": any Discord account may sign in. "closed": only accounts that already exist here.
+		"REGISTRATION": "open",
+		// Every URL handed to the game and to Discord uses this origin, whichever host a request came in on.
+		"PUBLIC_URL": "https://save.phibot.dev",
+		"WEBUI_BIND_URL": "https://phibot.dev/api/bind/cloud-sync",
+		"MAX_SAVE_BYTES": "1048576",
+		// replaced save files kept per player as backups: the current file and this many before it
+		"KEEP_HISTORY": "1"
+		// "TRACE": "all"   // keep every game request for `pnpm trace` (a written row each); unset keeps only refused ones, "off" none
+	}
+}

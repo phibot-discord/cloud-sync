@@ -1,0 +1,24 @@
+{
+	"name": "phigros-cloud-sync",
+	"private": true,
+	"license": "GPL-3.0-only",
+	"type": "module",
+	"scripts": {
+		"dev": "wrangler dev",
+		"deploy": "wrangler deploy",
+		"db:local": "wrangler d1 migrations apply DB --local",
+		"db:remote": "wrangler d1 migrations apply DB --remote",
+		"typecheck": "tsc --noEmit",
+		"test": "node test/e2e.mjs",
+		"logs": "wrangler tail --format pretty",
+		"gaps": "wrangler d1 execute DB --remote --command \"SELECT ts, method, host, path, query, ua FROM unknown_requests ORDER BY id DESC LIMIT 50\"",
+		"saves": "wrangler d1 execute DB --remote --command \"SELECT u.discord_name AS player, u.created_at AS joined, (SELECT COUNT(*) FROM game_saves s WHERE s.user_id = u.id) AS saves, (SELECT MAX(s.updated_at) FROM game_saves s WHERE s.user_id = u.id) AS last_sync, (SELECT COUNT(*) FROM files f WHERE f.user_id = u.id AND f.uploaded = 1) AS files FROM users u ORDER BY u.created_at\"",
+		"trace": "wrangler d1 execute phigros-cloud-sync --remote --command \"SELECT substr(ts, 12, 12) AS time, method, path, query, status, note FROM trace ORDER BY id DESC LIMIT 60\"",
+		"fmt": "pnpx @biomejs/biome format . --fix"
+	},
+	"devDependencies": {
+		"@cloudflare/workers-types": "^5.20261129.1",
+		"typescript": "^7.0.2",
+		"wrangler": "^4.169.1"
+	}
+}
