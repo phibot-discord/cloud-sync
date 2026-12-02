@@ -1,0 +1,12 @@
+ALTER TABLE relay ADD COLUMN ports INTEGER;
+ALTER TABLE relay ADD COLUMN per_port INTEGER;
+ALTER TABLE relay ADD COLUMN version INTEGER NOT NULL DEFAULT 0;
+
+ALTER TABLE relay_tunnels ADD COLUMN port INTEGER;
+ALTER TABLE relay_tunnels ADD COLUMN last_used_at TEXT;
+ALTER TABLE relay_tunnels ADD COLUMN renewed_at TEXT;
+UPDATE relay_tunnels SET port = (SELECT port FROM relay WHERE id = 1);
+
+ALTER TABLE game_saves ADD COLUMN history TEXT;
+ALTER TABLE files ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN keep_backups INTEGER;

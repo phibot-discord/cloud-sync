@@ -865,6 +865,129 @@ try {
 	);
 	ok("a file opens with its own key only");
 
+	{
+		const service = (method, path, body, key = "test-key") =>
+			fetch(`${BASE}${path}`, {
+				method,
+				headers: {
+					authorization: `Bearer ${key}`,
+					...(body ? { "content-type": "application/json" } : {}),
+				},
+				body: body && JSON.stringify(body),
+			});
+		const state = async () =>
+			(await service("GET", `/bind/backups?discordId=${BOB}`)).json();
+		const act = async (body) => {
+			const res = await service("POST", "/bind/backups", {
+				discordId: BOB,
+				...body,
+			});
+			return { status: res.status, ...(await res.json()) };
+		};
+		const pointBobAt = async (f) =>
+			(
+				await lc("PUT", `classes/_GameSave/${bobSave.json.objectId}`, {
+					session: bs,
+					body: { gameFile: ptr("_File", f.objectId) },
+				})
+			).status;
+		const backupOf = (s, f) => s.backups.find((b) => b.id === f.objectId);
+		assert.equal(
+			(await service("GET", `/bind/backups?discordId=${BOB}`, undefined, "x"))
+				.status,
+			401,
+		);
+		let s = await state();
+		assert.deepEqual(
+			[s.keep, s.maxKeep, s.current.id, s.current.summary],
+			[1, 2, fCur.objectId, "AA=="],
+		);
+		assert.equal(backupOf(s, fMid)?.summary, "AA==", "a backup keeps the summary it was saved with");
+		assert.ok(
+			Buffer.from(
+				await (
+					await service(
+						"GET",
+						`/bind/backups/file?discordId=${BOB}&id=${fMid.objectId}`,
+					)
+				).arrayBuffer(),
+			).equals(mid),
+		);
+		assert.equal(
+			(
+				await service(
+					"GET",
+					`/bind/backups/file?discordId=${ALICE}&id=${fMid.objectId}`,
+				)
+			).status,
+			404,
+			"a backup is only handed to its owner",
+		);
+		let r = await act({ action: "pin", id: fMid.objectId });
+		assert.equal(r.status, 200);
+		assert.ok(backupOf(r.backups, fMid).pinned);
+		r = await act({ action: "pin", id: fCur.objectId });
+		assert.deepEqual([r.status, r.code], [409, "current"]);
+		assert.equal((await act({ action: "keep", keep: 3 })).status, 400);
+		r = await act({ action: "keep", keep: 2 });
+		assert.deepEqual([r.status, r.backups.keep], [200, 2]);
+		r = await act({ action: "restore", id: fMid.objectId });
+		assert.equal(r.status, 200);
+		assert.equal(r.backups.current.id, fMid.objectId);
+		assert.ok(!backupOf(r.backups, fMid));
+		assert.deepEqual(
+			[backupOf(r.backups, fCur)?.summary, backupOf(r.backups, fCur)?.pinned],
+			["AA==", false],
+			"the save a restore replaces is a backup itself",
+		);
+		const restored = (
+			await lc("GET", `classes/_GameSave/${bobSave.json.objectId}`, {
+				session: bs,
+			})
+		).json;
+		assert.deepEqual(
+			[restored.gameFile.objectId, restored.gameFile.url, restored.summary],
+			[fMid.objectId, fMid.url, "AA=="],
+		);
+		assert.ok(
+			Date.parse(restored.modifiedAt.iso) > Date.now() - 60_000,
+			"a restored save is newer than the game's copy, so the game offers to download it",
+		);
+		r = await act({ action: "restore", id: fMid.objectId });
+		assert.deepEqual([r.status, r.code], [409, "current"]);
+		r = await act({ action: "delete", id: fCur.objectId });
+		assert.equal(r.status, 200);
+		assert.equal((await fetch(fCur.url)).status, 404);
+		ok("backups: listed with their summaries, downloaded by their owner, pinned, restored, deleted");
+
+		const f4 = await uploadFile(bs, bobId, crypto.randomBytes(3300));
+		assert.equal(await pointBobAt(f4), 200);
+		assert.equal((await act({ action: "pin", id: fMid.objectId })).status, 200);
+		await sleep(1300);
+		const f5 = await uploadFile(bs, bobId, crypto.randomBytes(3400));
+		assert.equal(await pointBobAt(f5), 200);
+		s = await state();
+		assert.ok(backupOf(s, fMid)?.pinned, "a pinned backup outlives later syncs");
+		if (backupOf(s, f4)) {
+			assert.equal((await act({ action: "pin", id: f4.objectId })).status, 200);
+			r = await act({ action: "keep", keep: 1 });
+			assert.deepEqual([r.status, r.code], [409, "unpin_first"]);
+			assert.equal((await act({ action: "unpin", id: f4.objectId })).status, 200);
+			r = await act({ action: "keep", keep: 1 });
+			assert.equal(r.status, 200);
+			assert.deepEqual(
+				r.backups.backups.map((b) => b.id),
+				[fMid.objectId],
+				"with one kept and that one pinned, the rest go",
+			);
+			ok("backups: pins count against how many are kept, and lowering it trims the rest");
+		} else {
+			console.log(
+				"skip backups: pins and how many are kept (start the Worker with --var BACKUP_SETTLE_SECONDS:1)",
+			);
+		}
+	}
+
 	const carol = (await (await open("6000" + run, "Carol")).json()).sessionToken;
 	const carolId = (await lc("GET", "users/me", { session: carol })).json
 		.objectId;
@@ -973,6 +1096,7 @@ try {
 		const relay = {
 			host: "relay.example",
 			port: 21000,
+			ports: 2,
 			serverPublicKey: wgKey(),
 			caCert: "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----",
 			relayKeyHash: crypto
@@ -1058,6 +1182,26 @@ try {
 			).status,
 			401,
 		);
+		const spread = published.perPort === 2;
+		if (spread) {
+			assert.deepEqual(
+				listed.devices.map((d) => [d.device, d.port]),
+				[
+					["Pixel", 21000],
+					["two", 21000],
+					["three", 21001],
+					["four", 21002],
+					["five", 21002],
+				],
+				"tunnels go to the emptiest port, and a new port opens once every open one is full",
+			);
+			assert.match(listed.devices[3].config, /Endpoint = relay\.example:21002\n/);
+			ok("relay: tunnels are spread over ports, and more ports open as they fill");
+		} else {
+			console.log(
+				"skip relay: ports (start the Worker with --var RELAY_PER_PORT:2)",
+			);
+		}
 		const late = await add("3000" + run, "Late");
 		if ((await (await svc("PUT", "/relay", relay)).json()).max === 6) {
 			assert.deepEqual([late.status, late.code], [503, "relay_full"]);
@@ -1098,8 +1242,76 @@ try {
 			!JSON.stringify(running).includes(privateIn(cfg)),
 			"the relay is given public keys only",
 		);
+		assert.ok(running.every((p) => Number.isInteger(p.port)));
+
+		const change = async (what, body) => {
+			const res = await svc("POST", `/relay/devices/${what}`, {
+				discordId: ALICE,
+				...body,
+			});
+			return { status: res.status, ...(await res.json()) };
+		};
+		const named = (list, name) => list.find((d) => d.device === name);
+		const two = named(listed.devices, "two");
+		assert.equal(
+			(await change("rename", { id: two.id, device: "Pixel" })).code,
+			"name_taken",
+		);
+		assert.equal(
+			named((await change("rename", { id: two.id, device: "Phone" })).devices, "Phone")
+				?.id,
+			two.id,
+		);
+		assert.equal(
+			(await change("revoke", { id: other.devices[0].id })).status,
+			404,
+			"another account's tunnel cannot be touched",
+		);
+		const before = (await (await peers()).json()).version;
+		assert.deepEqual(
+			await (await svc("GET", `/relay/peers?since=${before}`, undefined, "relay-key")).json(),
+			{ version: before, unchanged: true },
+			"an unchanged list is answered without it",
+		);
+		const renewed = await change("renew", { id: first.devices[0].id });
+		if (renewed.status === 200) {
+			const after = named(renewed.devices, "Pixel");
+			assert.ok(after.renewedAt);
+			assert.ok(Date.parse(after.expiresAt) > Date.parse(first.devices[0].expiresAt));
+			assert.equal(after.id, first.devices[0].id, "a renewed tunnel keeps its keys");
+		} else {
+			assert.deepEqual([renewed.status, renewed.code], [409, "not_yet"]);
+			assert.ok(Date.parse(renewed.renewAt) > Date.parse(renewed.now));
+		}
+		const three = named(listed.devices, "three");
+		const revoked = await change("revoke", { id: three.id });
+		assert.equal(revoked.devices.length, 4);
+		assert.ok(!named(revoked.devices, "three"));
+		const told = await (
+			await svc("POST", "/relay/peers", {
+				since: before,
+				used: [
+					{ publicKey: first.devices[0].id, secondsAgo: 30 },
+					{ publicKey: "nonsense", secondsAgo: 1 },
+				],
+			}, "relay-key")
+		).json();
+		assert.ok(told.version > before, "a change moves the list on");
+		assert.ok(!told.peers.some((p) => p.publicKey === three.id), "an invalidated tunnel is off the list");
+		const usedAt = Date.parse(
+			named(
+				(await (await svc("GET", `/relay/devices?discordId=${ALICE}`)).json()).devices,
+				"Pixel",
+			).lastUsedAt,
+		);
+		assert.ok(Math.abs(usedAt - (Date.now() - 30_000)) < 10_000, "the relay says when a tunnel was last used");
+		const both = await (
+			await svc("GET", `/relay/devices?discordId=${BOB}&backups=1`)
+		).json();
+		assert.ok(both.devices.length === 1 && both.backups?.current, "tunnels and backups in one call");
+		ok("relay: rename, renew and invalidate a tunnel; the relay is told what changed and says what was used");
 		if (first.leaseMinutes <= 1) {
-			await sleep(first.leaseMinutes * 60_000 + 500);
+			await sleep(first.leaseMinutes * 60_000 + 1500);
 			assert.deepEqual(
 				(await (await svc("GET", `/relay/devices?discordId=${ALICE}`)).json())
 					.devices,

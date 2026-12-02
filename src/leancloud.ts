@@ -67,7 +67,7 @@ const ptr = (className: string, objectId: string) => ({
 	objectId,
 });
 const isDelete = (v: any) => v && typeof v === "object" && v.__op === "Delete";
-const isFileRef = (v: any): v is { objectId: string } =>
+export const isFileRef = (v: any): v is { objectId: string } =>
 	v &&
 	typeof v === "object" &&
 	typeof v.objectId === "string" &&
@@ -320,7 +320,10 @@ async function deleteFile(): Promise<LcResult> {
  * Tells the web UI which session reads this Discord account's save, so it can bind the two
  * without the player pasting a token. Best effort: a later save write tells it again.
  */
-async function notifyWebui(env: Env, user: UserRow): Promise<void> {
+export async function notifyWebui(
+	env: Env,
+	user: Pick<UserRow, "discord_id" | "session_token">,
+): Promise<void> {
 	if (!env.WEBUI_BIND_URL || !env.WEBUI_BIND_KEY) return;
 	try {
 		const res = await fetch(env.WEBUI_BIND_URL, {
@@ -440,14 +443,16 @@ export async function revokeSession(req: Request, env: Env): Promise<Response> {
 }
 
 /** How many replaced save files a player keeps as backups. */
-function keepHistory(env: Env): number {
+export function keepHistory(env: Env): number {
 	const n = Number(env.KEEP_HISTORY ?? 1);
-	return Number.isInteger(n) && n >= 0 ? n : 1;
+	return Number.isInteger(n) && n >= 0 ? Math.min(n, MAX_KEEP) : 1;
 }
 
+export const MAX_KEEP = 2;
+
 /** The ids of the files a player's saves point at. */
-const REFERENCED =
-	"SELECT json_extract(j.value, '$.objectId') FROM game_saves s, json_each(s.data) j WHERE s.user_id = ?1 AND j.type = 'object' AND json_extract(j.value, '$.objectId') IS NOT NULL";
+export const referenced = (owner: string) =>
+	`SELECT json_extract(j.value, '$.objectId') FROM game_saves s, json_each(s.data) j WHERE s.user_id = ${owner} AND j.type = 'object' AND json_extract(j.value, '$.objectId') IS NOT NULL`;
 
 /**
  * One statement that deletes a player's files no save points at, beyond the newest
@@ -455,19 +460,28 @@ const REFERENCED =
  * costs no round trip of its own. A file not yet ten minutes old is left alone: an upload on
  * its way to being attached to a save looks unreferenced too.
  */
-function prune(env: Env, userId: string): D1PreparedStatement {
+export function pruneOwner(
+	env: Env,
+	owner: string,
+	value: string,
+): D1PreparedStatement {
 	const settle =
 		Number(env.BACKUP_SETTLE_SECONDS) > 0
 			? Number(env.BACKUP_SETTLE_SECONDS)
 			: 600;
+	const refs = referenced(owner);
+	const keep = `MAX(0, MIN(?4, COALESCE((SELECT keep_backups FROM users WHERE id = ${owner}), ?3)) - (SELECT COUNT(*) FROM files p WHERE p.user_id = ${owner} AND p.uploaded = 1 AND p.pinned = 1 AND p.id NOT IN (${refs})))`;
 	return env.DB.prepare(
-		`DELETE FROM files WHERE user_id = ?1 AND created_at < ?2 AND id NOT IN (${REFERENCED}) AND id NOT IN (SELECT f.id FROM files f WHERE f.user_id = ?1 AND f.uploaded = 1 AND f.id NOT IN (${REFERENCED}) ORDER BY f.created_at DESC LIMIT ?3)`,
+		`DELETE FROM files WHERE user_id = ${owner} AND created_at < ?2 AND pinned = 0 AND id NOT IN (${refs}) AND id NOT IN (SELECT f.id FROM files f WHERE f.user_id = ${owner} AND f.uploaded = 1 AND f.pinned = 0 AND f.id NOT IN (${refs}) ORDER BY f.created_at DESC LIMIT ${keep})`,
 	).bind(
-		userId,
+		value,
 		new Date(Date.now() - settle * 1000).toISOString(),
 		keepHistory(env),
+		MAX_KEEP,
 	);
 }
+
+const prune = (env: Env, userId: string) => pruneOwner(env, "?1", userId);
 
 /** PUT /_upload/<id>.<secret>: the bytes of a file registered through fileTokens. */
 export async function upload(
@@ -695,6 +709,34 @@ async function getSave(c: Authed, { id }: Args): Promise<LcResult> {
 		: notFound();
 }
 
+const HISTORY_MAX = 8;
+
+function replaced(
+	history: string | null | undefined,
+	before: { file: unknown; summary: unknown; modifiedAt: unknown },
+	now: unknown,
+	at: string,
+): string | null {
+	const old = isFileRef(before.file) ? before.file.objectId : null;
+	const next = isFileRef(now) ? now.objectId : null;
+	if (!old || old === next) return history ?? null;
+	let list: Json[] = [];
+	try {
+		const parsed = JSON.parse(history ?? "[]");
+		if (Array.isArray(parsed)) list = parsed;
+	} catch {}
+	list.push({
+		file: old,
+		summary: typeof before.summary === "string" ? before.summary : null,
+		modifiedAt:
+			typeof (before.modifiedAt as Json | undefined)?.iso === "string"
+				? (before.modifiedAt as Json).iso
+				: null,
+		replacedAt: at,
+	});
+	return JSON.stringify(list.slice(-HISTORY_MAX));
+}
+
 async function updateSave(c: Authed, { id, q, body }: Args): Promise<LcResult> {
 	const [found, mine] = await c.env.DB.batch<SaveRow | { id: string }>([
 		c.env.DB.prepare(
@@ -705,23 +747,30 @@ async function updateSave(c: Authed, { id, q, body }: Args): Promise<LcResult> {
 	const row = found.results[0] as SaveRow | undefined;
 	if (!row) return notFound();
 	const data: Json = JSON.parse(row.data);
+	const before = {
+		file: data.gameFile,
+		summary: data.summary,
+		modifiedAt: data.modifiedAt,
+	};
 	const bad = mergeSave(
 		data,
 		body,
 		new Set((mine.results as { id: string }[]).map((f) => f.id)),
 	);
 	if (bad) return bad;
+	const updatedAt = isoNow();
 	const fresh: SaveRow = {
 		...row,
 		data: JSON.stringify(data),
-		updated_at: isoNow(),
+		history: replaced(row.history, before, data.gameFile, updatedAt),
+		updated_at: updatedAt,
 	};
 	// The write, and the trim of the file it replaced, in one step.
 	const whole = q.get("fetchWhenSave") === "true";
 	const done = await c.env.DB.batch<FileRow>([
 		c.env.DB.prepare(
-			"UPDATE game_saves SET data = ?, updated_at = ? WHERE id = ?",
-		).bind(fresh.data, fresh.updated_at, id),
+			"UPDATE game_saves SET data = ?, history = ?, updated_at = ? WHERE id = ?",
+		).bind(fresh.data, fresh.history ?? null, fresh.updated_at, id),
 		prune(c.env, c.user.id),
 		...(whole ? [filesOf(c)] : []),
 	]);

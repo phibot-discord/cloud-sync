@@ -17,10 +17,12 @@ export interface Env {
 	KEEP_HISTORY?: string;
 	/** Origin put into URLs handed to the game and to Discord. Defaults to the request's origin. */
 	PUBLIC_URL?: string;
-	/** How long a device keeps a relay tunnel, in minutes. Defaults to three hours. */
+	/** How long a device keeps a relay tunnel, in minutes. Defaults to thirty days. */
 	RELAY_LEASE_MINUTES?: string;
-	/** How many relay tunnels may run at once, over all players. Defaults to 500. */
+	/** How many relay tunnels may run at once, over all players. Defaults to what the relay's ports hold. */
 	RELAY_MAX_TUNNELS?: string;
+	RELAY_RENEW_MINUTES?: string;
+	RELAY_PER_PORT?: string;
 	/** What the trace keeps: unset, requests through the relay that were refused; "all", every game request; "off", nothing. */
 	TRACE?: string;
 	/** How old an unattached file must be before it can be trimmed, in seconds. Ten minutes; shorter only in tests. */
@@ -67,6 +69,7 @@ export interface SaveRow {
 	id: string;
 	user_id: string;
 	data: string;
+	history?: string | null;
 	created_at: string;
 	updated_at: string;
 }

@@ -4,6 +4,7 @@
 //
 // TapTap's real-name / anti-addiction service (tds-tapsdk.cn.tapapis.com) is deliberately
 // not handled here.
+import * as backups from "./backups";
 import * as discord from "./discord";
 import * as lc from "./leancloud";
 import * as relay from "./relay";
@@ -175,6 +176,10 @@ async function route(
 		return lc.accountSession(req, env);
 	if (path === "/bind/revoke" && method === "POST")
 		return lc.revokeSession(req, env);
+	if (path === "/bind/backups" && read) return backups.list(req, env, url);
+	if (path === "/bind/backups" && method === "POST")
+		return backups.change(req, env);
+	if (path === "/bind/backups/file" && read) return backups.file(req, env, url);
 	if (path === "/oauth2/v1/token" && method === "POST")
 		return tap.token(req, env);
 	if (path === "/account/profile/v1" && read)
