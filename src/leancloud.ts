@@ -1,6 +1,7 @@
 // The slice of the TDS (LeanCloud) REST API that the game's cloud save uses, served at
 // /1.1/* in place of rak3ffdi.cloud.tds1.tapapis.cn. Client: LeanCloud C# SDK 1.0.3.
 import { accountFor } from "./discord";
+import { isService } from "./relay";
 import {
 	isoNow,
 	json,
@@ -15,6 +16,8 @@ import {
 	type SaveRow,
 	type UserRow,
 } from "./util";
+
+const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 type Json = Record<string, any>;
 
@@ -189,7 +192,7 @@ async function updateUser(c: Authed, { id, q, body }: Args): Promise<LcResult> {
 	const extra: Json = JSON.parse(c.user.extra);
 	let nickname = c.user.nickname;
 	for (const [k, v] of Object.entries(body)) {
-		if (USER_PROTECTED.has(k)) continue;
+		if (USER_PROTECTED.has(k) || UNSAFE_KEYS.has(k)) continue;
 		if (k === "nickname")
 			nickname = typeof v === "string" ? v.slice(0, 64) : null;
 		else if (isDelete(v)) delete extra[k];
@@ -336,8 +339,10 @@ export async function notifyWebui(
 				discordId: user.discord_id,
 				sessionToken: user.session_token,
 			}),
+			signal: AbortSignal.timeout(10_000),
 		});
 		if (!res.ok) console.warn("web UI did not take the binding", res.status);
+		await res.body?.cancel();
 	} catch (e) {
 		console.warn("web UI could not be reached", e);
 	}
@@ -352,14 +357,7 @@ export async function accountSession(
 	req: Request,
 	env: Env,
 ): Promise<Response> {
-	if (
-		!env.WEBUI_BIND_KEY ||
-		!safeEqual(
-			req.headers.get("authorization") ?? "",
-			`Bearer ${env.WEBUI_BIND_KEY}`,
-		)
-	)
-		return json({ code: "unauthorized" }, 401);
+	if (!isService(req, env)) return json({ code: "unauthorized" }, 401);
 	const body = (await req.json().catch(() => null)) as {
 		discordId?: unknown;
 		name?: unknown;
@@ -386,14 +384,7 @@ export async function sessionFor(
 	env: Env,
 	url: URL,
 ): Promise<Response> {
-	if (
-		!env.WEBUI_BIND_KEY ||
-		!safeEqual(
-			req.headers.get("authorization") ?? "",
-			`Bearer ${env.WEBUI_BIND_KEY}`,
-		)
-	)
-		return json({ code: "unauthorized" }, 401);
+	if (!isService(req, env)) return json({ code: "unauthorized" }, 401);
 	const discordId = url.searchParams.get("discordId") ?? "";
 	if (!/^\d{5,25}$/.test(discordId)) return json({ code: "bad_request" }, 400);
 	const user = await env.DB.prepare(
@@ -407,14 +398,7 @@ export async function sessionFor(
 }
 
 export async function revokeSession(req: Request, env: Env): Promise<Response> {
-	if (
-		!env.WEBUI_BIND_KEY ||
-		!safeEqual(
-			req.headers.get("authorization") ?? "",
-			`Bearer ${env.WEBUI_BIND_KEY}`,
-		)
-	)
-		return json({ code: "unauthorized" }, 401);
+	if (!isService(req, env)) return json({ code: "unauthorized" }, 401);
 	const body = (await req.json().catch(() => null)) as {
 		discordId?: unknown;
 	} | null;
@@ -540,9 +524,13 @@ export async function download(
 					}>()
 			: null;
 	if (!f) return new Response("Not found", { status: 404 });
+	// Always serve save blobs as inert downloads so untrusted mime_type cannot run JS on this origin.
 	const headers = {
-		"content-type": f.mime_type,
+		"content-type": "application/octet-stream",
 		"content-length": String(f.size),
+		"content-disposition": "attachment",
+		"x-content-type-options": "nosniff",
+		"content-security-policy": "sandbox",
 		"cache-control": "private, no-store",
 	};
 	// D1 returns a BLOB as an array of byte values.
@@ -580,7 +568,7 @@ function ownFiles(c: Authed, ids: string[]): D1PreparedStatement {
 /** Applies a client write to a save's stored fields. Returns an error result, or null when applied. */
 function mergeSave(data: Json, body: Json, own: Set<string>): LcResult | null {
 	for (const [k, v] of Object.entries(body)) {
-		if (SAVE_RESERVED.has(k)) continue;
+		if (SAVE_RESERVED.has(k) || UNSAFE_KEYS.has(k)) continue;
 		if (isDelete(v)) {
 			delete data[k];
 		} else if (isFileRef(v)) {
@@ -821,6 +809,7 @@ async function dispatch(
 	path: string,
 	q: URLSearchParams,
 	body: Json,
+	inBatch = false,
 ): Promise<LcResult | null> {
 	let seg: string[];
 	try {
@@ -840,7 +829,8 @@ async function dispatch(
 		if (a === "date" && method === "GET")
 			return ok({ __type: "Date", iso: isoNow() });
 		if (a === "users" && method === "POST") return loginWithAuthData(c, body);
-		if (a === "batch" && method === "POST") return batch(c, body);
+		if (a === "batch" && method === "POST")
+			return inBatch ? null : batch(c, body);
 		if (a === "fileCallback" && method === "POST") return fileCallback(c, args);
 		if (a === "fileTokens" && method === "POST")
 			return c.user ? createFileToken(c as Authed, args) : NO_SESSION();
@@ -868,15 +858,14 @@ async function batch(c: Ctx, body: Json): Promise<LcResult> {
 		const path = u?.pathname.replace(/^\/1\.1\//, "") ?? "";
 		const res = !u
 			? malformedPath()
-			: path === "batch"
-				? null
-				: await dispatch(
-						c,
-						String(r?.method ?? "GET").toUpperCase(),
-						path,
-						u.searchParams,
-						r?.body ?? {},
-					);
+			: await dispatch(
+					c,
+					String(r?.method ?? "GET").toUpperCase(),
+					path,
+					u.searchParams,
+					r?.body ?? {},
+					true,
+				);
 		out.push(
 			!res
 				? { error: { code: 404, error: "API not found." } }

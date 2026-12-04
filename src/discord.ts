@@ -130,16 +130,20 @@ async function discordIdentity(
 			code,
 			redirect_uri: callbackUrl(env, req),
 		}),
+		signal: AbortSignal.timeout(10_000),
 	});
 	if (!tokenRes.ok) {
+		await tokenRes.body?.cancel();
 		console.warn("discord token exchange failed", tokenRes.status);
 		return null;
 	}
 	const { access_token } = (await tokenRes.json()) as { access_token?: string };
 	const meRes = await fetch(`${discordBase(env)}/api/users/@me`, {
 		headers: { authorization: `Bearer ${access_token}` },
+		signal: AbortSignal.timeout(10_000),
 	});
 	if (!meRes.ok) {
+		await meRes.body?.cancel();
 		console.warn("discord identity lookup failed", meRes.status);
 		return null;
 	}

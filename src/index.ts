@@ -230,12 +230,16 @@ export default {
 							console.warn("trace failed", e),
 						),
 					);
+				} else if (sent?.body) {
+					exec.waitUntil(sent.body.cancel().catch(() => {}));
 				}
 				return res;
 			}
+			if (sent?.body) exec.waitUntil(sent.body.cancel().catch(() => {}));
 			if (fromGame(req, url)) exec.waitUntil(logUnknown(env, req, url));
 			return json({ code: 404, error: "API not found." }, 404);
 		} catch (e) {
+			if (sent?.body) exec.waitUntil(sent.body.cancel().catch(() => {}));
 			console.error("request failed", req.method, url.pathname, e);
 			return json({ code: 1, error: "Internal server error." }, 500);
 		}

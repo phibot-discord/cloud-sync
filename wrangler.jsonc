@@ -3,7 +3,7 @@
 	"name": "phigros-cloud-sync",
 	"main": "src/index.ts",
 	"compatibility_date": "2026-01-01",
-	"observability": { "enabled": true },
+	"observability": { "enabled": true, "traces": { "enabled": true } },
 	"routes": [{ "pattern": "save.phibot.dev", "custom_domain": true }],
 	"workers_dev": false,
 	"d1_databases": [
