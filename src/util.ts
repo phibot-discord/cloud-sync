@@ -147,6 +147,20 @@ export async function hmacSha1B64(
 	return toB64(await crypto.subtle.sign("HMAC", k, enc.encode(message)));
 }
 
+export async function hmacSha256Hex(
+	key: string,
+	message: string,
+): Promise<string> {
+	const k = await crypto.subtle.importKey(
+		"raw",
+		enc.encode(key),
+		{ name: "HMAC", hash: "SHA-256" },
+		false,
+		["sign"],
+	);
+	return toHex(await crypto.subtle.sign("HMAC", k, enc.encode(message)));
+}
+
 /** Constant-time string comparison. */
 export function safeEqual(a: string, b: string): boolean {
 	const x = enc.encode(a);
@@ -167,12 +181,44 @@ export function json(data: unknown, status = 200): Response {
 	});
 }
 
+let cachedRelayKeyHash: { hash: string | null; at: number } | null = null;
+const RELAY_HASH_TTL_MS = 60_000;
+
+export function setCachedRelayKeyHash(hash: string | null): void {
+	cachedRelayKeyHash = { hash, at: Date.now() };
+}
+
+async function getRelayKeyHash(env: Env): Promise<string | null> {
+	const now = Date.now();
+	if (cachedRelayKeyHash && now - cachedRelayKeyHash.at < RELAY_HASH_TTL_MS) {
+		return cachedRelayKeyHash.hash;
+	}
+	const row = await env.DB.prepare("SELECT key_hash FROM relay WHERE id = 1")
+		.first<{ key_hash: string | null }>()
+		.catch(() => null);
+	const hash = row?.key_hash ?? null;
+	cachedRelayKeyHash = { hash, at: now };
+	return hash;
+}
+
+const PEER_TAG = /^[0-9a-f]{16}$/;
+const PEER_PROOF = /^[0-9a-f]{64}$/;
+
 export async function overLimit(
 	env: Env,
 	req: Request,
 	prefix: string,
 ): Promise<boolean> {
 	if (!env.LIMITER) return false;
+	const peer = req.headers.get("x-phi-relay-peer") ?? "";
+	const proof = req.headers.get("x-phi-relay-proof") ?? "";
+	if (PEER_TAG.test(peer) && PEER_PROOF.test(proof)) {
+		const keyHash = await getRelayKeyHash(env);
+		if (keyHash && safeEqual(await hmacSha256Hex(keyHash, peer), proof)) {
+			return !(await env.LIMITER.limit({ key: `${prefix}:peer:${peer}` }))
+				.success;
+		}
+	}
 	const ip = req.headers.get("cf-connecting-ip") ?? "local";
 	return !(await env.LIMITER.limit({ key: `${prefix}:${ip}` })).success;
 }
@@ -180,13 +226,16 @@ export async function overLimit(
 export const publicOrigin = (env: Env, req: Request) =>
 	(env.PUBLIC_URL || new URL(req.url).origin).replace(/\/+$/, "");
 
-/** Reads a request body, giving up (null) as soon as it exceeds `max` bytes. */
+/** Reads a request or response body, giving up (null) as soon as it exceeds `max` bytes. */
 export async function readCapped(
-	req: Request,
+	req: Pick<Request, "headers" | "body">,
 	max: number,
 ): Promise<Uint8Array | null> {
 	const declared = Number(req.headers.get("content-length"));
-	if (Number.isFinite(declared) && declared > max) return null;
+	if (Number.isFinite(declared) && declared > max) {
+		await req.body?.cancel().catch(() => {});
+		return null;
+	}
 	if (!req.body) return new Uint8Array();
 	const reader = req.body.getReader();
 	const chunks: Uint8Array[] = [];
@@ -196,7 +245,7 @@ export async function readCapped(
 		if (done) break;
 		total += value.byteLength;
 		if (total > max) {
-			await reader.cancel();
+			await reader.cancel().catch(() => {});
 			return null;
 		}
 		chunks.push(value);

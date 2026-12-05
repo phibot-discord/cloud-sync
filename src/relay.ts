@@ -12,7 +12,15 @@
 // the list and stops working. Keys are never reused, so there is no pool to run dry, only a cap
 // on how many tunnels may run at once.
 import { backupReads, backupsOf } from "./backups";
-import { isoNow, json, safeEqual, sha256Hex, type Env } from "./util";
+import {
+	isoNow,
+	json,
+	readCapped,
+	safeEqual,
+	setCachedRelayKeyHash,
+	sha256Hex,
+	type Env,
+} from "./util";
 
 interface RelayRow {
 	host: string;
@@ -242,6 +250,7 @@ async function publish(req: Request, env: Env): Promise<Response> {
 		).bind(now),
 	]);
 	ca = { cert: caCert, at: Date.now() };
+	setCachedRelayKeyHash(keyHash);
 	const relay = relayOf(env, {
 		host,
 		port,
@@ -310,8 +319,9 @@ async function addDevice(req: Request, env: Env): Promise<Response> {
 		return listing(env, relay, tunnels, now);
 	if (tunnels.length >= MAX_DEVICES) return refuse(409, "device_limit");
 	const loads = all.results as Load[];
+	const cap = maxTunnels(env, relay);
 	const running = loads.reduce((sum, l) => sum + l.n, 0);
-	const port = running < maxTunnels(env, relay) ? pickPort(relay, loads) : null;
+	const port = running < cap ? pickPort(relay, loads) : null;
 	// Every tunnel the relay is allowed is running: say when the next one ends.
 	if (port === null) {
 		const next = loads
@@ -334,9 +344,9 @@ async function addDevice(req: Request, env: Env): Promise<Response> {
 		last_used_at: null,
 		renewed_at: null,
 	};
-	await env.DB.batch([
+	const [inserted] = await env.DB.batch([
 		env.DB.prepare(
-			"INSERT INTO relay_tunnels (public_key, private_key, discord_id, device, created_at, expires_at, port) VALUES (?, ?, ?, ?, ?, ?, ?)",
+			"INSERT INTO relay_tunnels (public_key, private_key, discord_id, device, created_at, expires_at, port) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7 WHERE NOT EXISTS (SELECT 1 FROM relay_tunnels WHERE discord_id = ?3 AND device = ?4 AND expires_at > ?5) AND (SELECT COUNT(*) FROM relay_tunnels WHERE discord_id = ?3 AND expires_at > ?5) < ?8 AND (SELECT COUNT(*) FROM relay_tunnels WHERE expires_at > ?5) < ?9 AND (SELECT COUNT(*) FROM relay_tunnels WHERE expires_at > ?5 AND COALESCE(port, ?10) = ?7) < ?11",
 		).bind(
 			made.public_key,
 			made.private_key,
@@ -345,13 +355,36 @@ async function addDevice(req: Request, env: Env): Promise<Response> {
 			now,
 			made.expires_at,
 			port,
+			MAX_DEVICES,
+			cap,
+			relay.port,
+			relay.perPort,
 		),
-		env.DB.prepare(BUMP),
+		env.DB.prepare(
+			`${BUMP} AND EXISTS (SELECT 1 FROM relay_tunnels WHERE public_key = ?1)`,
+		).bind(made.public_key),
 		// Ended tunnels are of no use to anyone; a day is kept for looking into a complaint.
 		env.DB.prepare("DELETE FROM relay_tunnels WHERE expires_at < ?").bind(
 			new Date(Date.now() - 86_400_000).toISOString(),
 		),
 	]);
+	if (!inserted.meta.changes) {
+		const [freshMine, freshAll] = await env.DB.batch<TunnelRow | Load>([
+			env.DB.prepare(TUNNELS_OF).bind(discordId, now),
+			env.DB.prepare(
+				"SELECT port, COUNT(*) AS n, MIN(expires_at) AS next FROM relay_tunnels WHERE expires_at > ? GROUP BY port",
+			).bind(now),
+		]);
+		const freshTunnels = freshMine.results as TunnelRow[];
+		if (freshTunnels.some((t) => t.device === device))
+			return listing(env, relay, freshTunnels, now);
+		if (freshTunnels.length >= MAX_DEVICES) return refuse(409, "device_limit");
+		const next = (freshAll.results as Load[])
+			.map((l) => l.next)
+			.filter((n): n is string => Boolean(n))
+			.sort()[0];
+		return json({ code: "relay_full", now, retryAt: next ?? now }, 503);
+	}
 	return listing(env, relay, [...tunnels, made], now);
 }
 
@@ -449,6 +482,8 @@ const isUsed = (u: unknown): u is Used =>
 const MARK_USED =
 	"UPDATE relay_tunnels SET last_used_at = u.at FROM (SELECT json_extract(value, '$.key') AS key, json_extract(value, '$.at') AS at FROM json_each(?2)) AS u WHERE relay_tunnels.public_key = u.key AND (relay_tunnels.last_used_at IS NULL OR relay_tunnels.last_used_at < u.at) AND EXISTS (SELECT 1 FROM relay WHERE id = 1 AND key_hash = ?1)";
 
+const PEERS_MAX_BODY = 512 * 1024;
+
 /**
  * GET or POST /relay/peers, from the relay: the public key of every tunnel that is running, how
  * long it has left and its port. A POST also says which tunnels were used lately; with `since`,
@@ -457,9 +492,30 @@ const MARK_USED =
 async function peers(req: Request, env: Env, url: URL): Promise<Response> {
 	const keyHash = await relayKeyHash(req);
 	if (!keyHash) return refuse(401, "unauthorized");
-	const body = (
-		req.method === "POST" ? await req.json().catch(() => null) : null
-	) as { since?: unknown; used?: unknown } | null;
+	const auth = await env.DB.prepare(
+		"SELECT version, port FROM relay WHERE id = 1 AND key_hash = ?",
+	)
+		.bind(keyHash)
+		.first<{ version: number | null; port: number | null }>();
+	if (!auth) {
+		await req.body?.cancel().catch(() => {});
+		return refuse(401, "unauthorized");
+	}
+	let body: { since?: unknown; used?: unknown } | null = null;
+	if (req.method === "POST") {
+		const raw = await readCapped(req, PEERS_MAX_BODY);
+		if (!raw) return refuse(413, "too_large");
+		if (raw.byteLength) {
+			try {
+				body = JSON.parse(new TextDecoder().decode(raw)) as {
+					since?: unknown;
+					used?: unknown;
+				};
+			} catch {
+				body = null;
+			}
+		}
+	}
 	const sinceRaw = body?.since ?? url.searchParams.get("since");
 	const since =
 		sinceRaw !== null && sinceRaw !== "" && Number.isInteger(Number(sinceRaw))

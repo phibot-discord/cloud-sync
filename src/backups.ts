@@ -96,15 +96,19 @@ export function backupsOf(env: Env, results: D1Result[]): Backups | null {
 		.map((s) => {
 			const data = (parse(s.data) ?? {}) as Json;
 			const history = parse(s.history);
+			const fileRefs = Object.values(data)
+				.filter(isFileRef)
+				.map((v) => v.objectId);
 			return {
 				file: isFileRef(data.gameFile) ? data.gameFile.objectId : null,
+				fileRefs,
 				summary: typeof data.summary === "string" ? data.summary : null,
 				modifiedAt: isoOf(data.modifiedAt) ?? s.updated_at,
 				history: (Array.isArray(history) ? history : []) as Entry[],
 			};
 		})
 		.sort((a, b) => b.modifiedAt.localeCompare(a.modifiedAt));
-	const refs = new Set(saves.map((s) => s.file).filter(Boolean));
+	const refs = new Set(saves.flatMap((s) => s.fileRefs));
 	const known = new Map<string, Entry>();
 	for (const s of saves)
 		for (const e of s.history)
@@ -204,7 +208,9 @@ const ACTIONS: readonly Action[] = [
 	"keep",
 ];
 
-const SUMMARY_OF = `(SELECT json_extract(h.value, '$.summary') FROM json_each(game_saves.history) h WHERE json_extract(h.value, '$.file') = ?2 ORDER BY CAST(h.key AS INTEGER) DESC LIMIT 1)`;
+const ACTIVE_SAVE = `SELECT id FROM game_saves WHERE user_id = ${OWNER} ORDER BY COALESCE(json_extract(data, '$.modifiedAt.iso'), updated_at) DESC, updated_at DESC LIMIT 1`;
+const SUMMARY_OF = `(SELECT json_extract(h.value, '$.summary') FROM game_saves gs, json_each(gs.history) h WHERE gs.user_id = ${OWNER} AND json_extract(h.value, '$.file') = ?2 ORDER BY gs.updated_at DESC, CAST(h.key AS INTEGER) DESC LIMIT 1)`;
+const APPEND_AND_TRIM_HISTORY = `(SELECT COALESCE(json_group_array(json(v)), '[]') FROM (SELECT v FROM (SELECT CAST(key AS INTEGER) AS k, value AS v FROM json_each(json_insert(COALESCE(history, '[]'), '$[#]', json_object('file', json_extract(data, '$.gameFile.objectId'), 'summary', json_extract(data, '$.summary'), 'modifiedAt', json_extract(data, '$.modifiedAt.iso'), 'replacedAt', ?3))) ORDER BY k DESC LIMIT 8) ORDER BY k ASC))`;
 
 function writes(
 	env: Env,
@@ -243,11 +249,14 @@ function writes(
 		];
 	return [
 		env.DB.prepare(
-			`UPDATE game_saves SET data = json_set(data, '$.gameFile', json_object('__type', 'Pointer', 'className', '_File', 'objectId', ?2), '$.summary', ${SUMMARY_OF}, '$.modifiedAt', json_object('__type', 'Date', 'iso', ?3)), history = json_insert(COALESCE(history, '[]'), '$[#]', json_object('file', json_extract(data, '$.gameFile.objectId'), 'summary', json_extract(data, '$.summary'), 'modifiedAt', json_extract(data, '$.modifiedAt.iso'), 'replacedAt', ?3)), updated_at = ?3 WHERE id = (SELECT id FROM game_saves WHERE user_id = ${OWNER} ORDER BY updated_at DESC LIMIT 1) AND ${SUMMARY_OF} IS NOT NULL AND EXISTS (SELECT 1 FROM files WHERE id = ?2 AND user_id = ${OWNER} AND uploaded = 1 AND id NOT IN (${REFS}))`,
+			`UPDATE game_saves SET data = json_set(data, '$.gameFile', json_object('__type', 'Pointer', 'className', '_File', 'objectId', ?2), '$.summary', ${SUMMARY_OF}, '$.modifiedAt', json_object('__type', 'Date', 'iso', ?3)), history = ${APPEND_AND_TRIM_HISTORY}, updated_at = ?3 WHERE id = (${ACTIVE_SAVE}) AND ${SUMMARY_OF} IS NOT NULL AND EXISTS (SELECT 1 FROM files WHERE id = ?2 AND user_id = ${OWNER} AND uploaded = 1 AND id NOT IN (${REFS}))`,
 		).bind(discordId, id, now),
 		env.DB.prepare(
 			`UPDATE files SET pinned = 0 WHERE id = ?2 AND user_id = ${OWNER} AND pinned = 1 AND id IN (${REFS})`,
 		).bind(discordId, id),
+		env.DB.prepare(
+			`UPDATE files SET updated_at = ?2 WHERE user_id = ${OWNER} AND id = (SELECT json_extract(h.value, '$.file') FROM game_saves gs, json_each(gs.history) h WHERE gs.id = (${ACTIVE_SAVE}) AND json_extract(h.value, '$.replacedAt') = ?2 ORDER BY CAST(h.key AS INTEGER) DESC LIMIT 1)`,
+		).bind(discordId, now),
 		prune,
 	];
 }

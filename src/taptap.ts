@@ -15,6 +15,7 @@ import {
 	overLimit,
 	publicOrigin,
 	randString,
+	readCapped,
 	safeEqual,
 	sha256B64Url,
 	unixNow,
@@ -93,8 +94,12 @@ const tokenData = (t: TokenRow) => ({
 	scope: "public_profile",
 });
 
+const TOKEN_MAX_BODY = 16 * 1024;
+
 export async function token(req: Request, env: Env): Promise<Response> {
-	const form = new URLSearchParams(await req.text());
+	const raw = await readCapped(req, TOKEN_MAX_BODY);
+	if (!raw) return tapErr(413, "invalid_request", "Request too large.");
+	const form = new URLSearchParams(new TextDecoder().decode(raw));
 	const grant = form.get("grant_type");
 
 	if (grant === "authorization_code") {

@@ -13,6 +13,7 @@ import {
 	publicOrigin,
 	randHex,
 	randString,
+	readCapped,
 	safeEqual,
 	unixNow,
 	type Env,
@@ -277,20 +278,50 @@ export async function callback(
 	});
 }
 
+const CONFIRM_MAX_BODY = 16 * 1024;
+
 /** POST /auth/confirm: the Continue / Cancel choice from the confirmation page. */
 export async function confirm(req: Request, env: Env): Promise<Response> {
-	const form = await req.formData().catch(() => null);
-	if (!form) return expired();
-	const login = await liveLogin(env, String(form.get("id") ?? ""));
+	const ct = (req.headers.get("content-type") ?? "").toLowerCase();
+	const isUrlEncoded = ct.startsWith("application/x-www-form-urlencoded");
+	const isMultipart = ct.startsWith("multipart/form-data");
+	if (!isUrlEncoded && !isMultipart) {
+		await req.body?.cancel().catch(() => {});
+		return expired();
+	}
+	const raw = await readCapped(req, CONFIRM_MAX_BODY);
+	if (!raw) return expired();
+	let id = "";
+	let key = "";
+	let okVal = "";
+	if (isUrlEncoded) {
+		const params = new URLSearchParams(new TextDecoder().decode(raw));
+		id = params.get("id") ?? "";
+		key = params.get("key") ?? "";
+		okVal = params.get("ok") ?? "";
+	} else {
+		const form = await new Request("https://local/confirm", {
+			method: "POST",
+			headers: { "content-type": req.headers.get("content-type") ?? "" },
+			body: raw,
+		})
+			.formData()
+			.catch(() => null);
+		if (!form) return expired();
+		id = String(form.get("id") ?? "");
+		key = String(form.get("key") ?? "");
+		okVal = String(form.get("ok") ?? "");
+	}
+	const login = await liveLogin(env, id);
 	if (
 		!login ||
 		login.status !== "authenticated" ||
 		!login.confirm_key ||
-		!safeEqual(String(form.get("key") ?? ""), login.confirm_key)
+		!safeEqual(key, login.confirm_key)
 	) {
 		return expired();
 	}
-	if (form.get("ok") !== "1") {
+	if (okVal !== "1") {
 		await settle(env, login.id, "authenticated", "denied");
 		return messagePage(
 			"Sign-in cancelled",

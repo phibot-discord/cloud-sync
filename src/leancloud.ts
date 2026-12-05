@@ -212,7 +212,6 @@ async function updateUser(c: Authed, { id, q, body }: Args): Promise<LcResult> {
 		extra: extraText,
 		updated_at: updatedAt,
 	};
-	sessions.set(fresh.session_token, { user: fresh, at: Date.now() });
 	return ok(
 		q.get("fetchWhenSave") === "true"
 			? userJson(fresh, true)
@@ -406,10 +405,7 @@ export async function revokeSession(req: Request, env: Env): Promise<Response> {
 	if (!/^\d{5,25}$/.test(discordId)) return json({ code: "bad_request" }, 400);
 	const fresh = newSessionToken();
 	const owner = "(SELECT id FROM users WHERE discord_id = ?)";
-	const [before, renewed] = await env.DB.batch<{ session_token: string }>([
-		env.DB.prepare("SELECT session_token FROM users WHERE discord_id = ?").bind(
-			discordId,
-		),
+	const [renewed] = await env.DB.batch([
 		env.DB.prepare(
 			"UPDATE users SET session_token = ?, updated_at = ? WHERE discord_id = ?",
 		).bind(fresh, isoNow(), discordId),
@@ -419,10 +415,11 @@ export async function revokeSession(req: Request, env: Env): Promise<Response> {
 		env.DB.prepare(`DELETE FROM auth_codes WHERE user_id = ${owner}`).bind(
 			discordId,
 		),
+		env.DB.prepare(`DELETE FROM logins WHERE user_id = ${owner}`).bind(
+			discordId,
+		),
 	]);
 	if (!renewed.meta.changes) return json({ code: "no_account" }, 404);
-	const old = before.results[0]?.session_token;
-	if (old) sessions.delete(old);
 	return json({ sessionToken: fresh });
 }
 
@@ -436,7 +433,7 @@ export const MAX_KEEP = 2;
 
 /** The ids of the files a player's saves point at. */
 export const referenced = (owner: string) =>
-	`SELECT json_extract(j.value, '$.objectId') FROM game_saves s, json_each(s.data) j WHERE s.user_id = ${owner} AND j.type = 'object' AND json_extract(j.value, '$.objectId') IS NOT NULL`;
+	`SELECT json_extract(j.value, '$.objectId') FROM game_saves s, json_each(s.data) j WHERE s.user_id = ${owner} AND j.type = 'object' AND json_extract(j.value, '$.objectId') IS NOT NULL AND (json_extract(j.value, '$.__type') = 'File' OR (json_extract(j.value, '$.__type') = 'Pointer' AND json_extract(j.value, '$.className') = '_File'))`;
 
 /**
  * One statement that deletes a player's files no save points at, beyond the newest
@@ -456,7 +453,7 @@ export function pruneOwner(
 	const refs = referenced(owner);
 	const keep = `MAX(0, MIN(?4, COALESCE((SELECT keep_backups FROM users WHERE id = ${owner}), ?3)) - (SELECT COUNT(*) FROM files p WHERE p.user_id = ${owner} AND p.uploaded = 1 AND p.pinned = 1 AND p.id NOT IN (${refs})))`;
 	return env.DB.prepare(
-		`DELETE FROM files WHERE user_id = ${owner} AND created_at < ?2 AND pinned = 0 AND id NOT IN (${refs}) AND id NOT IN (SELECT f.id FROM files f WHERE f.user_id = ${owner} AND f.uploaded = 1 AND f.pinned = 0 AND f.id NOT IN (${refs}) ORDER BY f.created_at DESC LIMIT ${keep})`,
+		`DELETE FROM files WHERE user_id = ${owner} AND created_at < ?2 AND pinned = 0 AND id NOT IN (${refs}) AND id NOT IN (SELECT f.id FROM files f WHERE f.user_id = ${owner} AND f.uploaded = 1 AND f.pinned = 0 AND f.id NOT IN (${refs}) ORDER BY f.updated_at DESC, f.created_at DESC LIMIT ${keep})`,
 	).bind(
 		value,
 		new Date(Date.now() - settle * 1000).toISOString(),
@@ -610,9 +607,16 @@ async function listSaves(c: Authed, { q }: Args): Promise<LcResult> {
 		filter += " AND id = ?";
 		binds.push(where.objectId);
 	}
-	const limit = Math.min(Math.max(Number(q.get("limit") ?? 100) || 0, 0), 1000);
-	const skip = Math.max(Number(q.get("skip") ?? 0) || 0, 0);
-	const order = ORDERS[q.get("order") ?? "createdAt"] ?? ORDERS.createdAt;
+	const rawLimit = Number(q.get("limit") ?? 100);
+	const limit = Number.isFinite(rawLimit)
+		? Math.min(Math.max(Math.trunc(rawLimit), 0), 1000)
+		: 100;
+	const rawSkip = Number(q.get("skip") ?? 0);
+	const skip = Number.isFinite(rawSkip) ? Math.max(Math.trunc(rawSkip), 0) : 0;
+	const rawOrder = q.get("order") ?? "createdAt";
+	const order = Object.hasOwn(ORDERS, rawOrder)
+		? ORDERS[rawOrder]
+		: ORDERS.createdAt;
 	// The saves and the files they point at, in one round trip.
 	const [rows, fileRows] = await c.env.DB.batch<SaveRow | FileRow>([
 		c.env.DB.prepare(
@@ -638,19 +642,12 @@ async function listSaves(c: Authed, { q }: Args): Promise<LcResult> {
 }
 
 async function createSave(c: Authed, { q, body }: Args): Promise<LcResult> {
-	const [count, mine] = await c.env.DB.batch<{ n: number } | { id: string }>([
-		c.env.DB.prepare(
-			"SELECT COUNT(*) AS n FROM game_saves WHERE user_id = ?",
-		).bind(c.user.id),
-		ownFiles(c, fileIdsIn(body)),
-	]);
-	if (((count.results[0] as { n: number } | undefined)?.n ?? 0) >= MAX_SAVES)
-		return err(403, 119, "Save quota reached.");
+	const mine = await ownFiles(c, fileIdsIn(body)).all<{ id: string }>();
 	const data: Json = {};
 	const bad = mergeSave(
 		data,
 		body,
-		new Set((mine.results as { id: string }[]).map((f) => f.id)),
+		new Set(mine.results.map((f) => f.id)),
 	);
 	if (bad) return bad;
 	const at = isoNow();
@@ -664,11 +661,12 @@ async function createSave(c: Authed, { q, body }: Args): Promise<LcResult> {
 	const whole = q.get("fetchWhenSave") === "true";
 	const done = await c.env.DB.batch<FileRow>([
 		c.env.DB.prepare(
-			"INSERT INTO game_saves (id, user_id, data, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-		).bind(row.id, row.user_id, row.data, at, at),
+			"INSERT INTO game_saves (id, user_id, data, created_at, updated_at) SELECT ?1, ?2, ?3, ?4, ?4 WHERE (SELECT COUNT(*) FROM game_saves WHERE user_id = ?2) < ?5",
+		).bind(row.id, row.user_id, row.data, at, MAX_SAVES),
 		prune(c.env, c.user.id),
 		...(whole ? [filesOf(c)] : []),
 	]);
+	if (!done[0].meta.changes) return err(403, 119, "Save quota reached.");
 	c.exec.waitUntil(notifyWebui(c.env, c.user));
 	return ok(
 		whole
@@ -753,12 +751,22 @@ async function updateSave(c: Authed, { id, q, body }: Args): Promise<LcResult> {
 		history: replaced(row.history, before, data.gameFile, updatedAt),
 		updated_at: updatedAt,
 	};
+	const oldFileId = isFileRef(before.file) ? before.file.objectId : null;
+	const nextFileId = isFileRef(data.gameFile) ? data.gameFile.objectId : null;
+	const replacedOld = oldFileId && oldFileId !== nextFileId ? oldFileId : null;
 	// The write, and the trim of the file it replaced, in one step.
 	const whole = q.get("fetchWhenSave") === "true";
 	const done = await c.env.DB.batch<FileRow>([
 		c.env.DB.prepare(
 			"UPDATE game_saves SET data = ?, history = ?, updated_at = ? WHERE id = ?",
 		).bind(fresh.data, fresh.history ?? null, fresh.updated_at, id),
+		...(replacedOld
+			? [
+					c.env.DB.prepare(
+						"UPDATE files SET updated_at = ? WHERE id = ? AND user_id = ?",
+					).bind(updatedAt, replacedOld, c.user.id),
+				]
+			: []),
 		prune(c.env, c.user.id),
 		...(whole ? [filesOf(c)] : []),
 	]);
@@ -767,7 +775,7 @@ async function updateSave(c: Authed, { id, q, body }: Args): Promise<LcResult> {
 		whole
 			? saveJson(
 					fresh,
-					new Map(done[2].results.map((f) => [f.id, f])),
+					new Map(done[done.length - 1].results.map((f) => [f.id, f])),
 					c.origin,
 				)
 			: { objectId: id, updatedAt: fresh.updated_at },
@@ -877,30 +885,14 @@ async function batch(c: Ctx, body: Json): Promise<LcResult> {
 	return ok(out);
 }
 
-/**
- * The player a session belongs to. A sync is a handful of requests within seconds, each of
- * which would otherwise look the player up again, so this isolate remembers them briefly.
- */
-const SESSION_MEMORY_MS = 30_000;
-const sessions = new Map<string, { user: UserRow; at: number }>();
-
 async function userOf(
 	env: Env,
 	session: string | null,
 ): Promise<UserRow | null> {
 	if (!session) return null;
-	const seen = sessions.get(session);
-	if (seen && Date.now() - seen.at < SESSION_MEMORY_MS) return seen.user;
-	const user = await env.DB.prepare(
-		"SELECT * FROM users WHERE session_token = ?",
-	)
+	return env.DB.prepare("SELECT * FROM users WHERE session_token = ?")
 		.bind(session)
 		.first<UserRow>();
-	if (user) {
-		if (sessions.size >= 500) sessions.clear();
-		sessions.set(session, { user, at: Date.now() });
-	}
-	return user;
 }
 
 /** Entry point for /1.1/*. Returns null for endpoints this server does not implement. */

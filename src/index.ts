@@ -9,7 +9,7 @@ import * as discord from "./discord";
 import * as lc from "./leancloud";
 import * as relay from "./relay";
 import * as tap from "./taptap";
-import { isoNow, json, overLimit, type Env } from "./util";
+import { isoNow, json, overLimit, readCapped, type Env } from "./util";
 
 /** The relay names the host the game was really calling in this header. */
 const ORIGINAL_HOST = "x-phi-original-host";
@@ -51,6 +51,30 @@ const TRACED = /^\/(1\.1\/(?!date$)|f\/|_upload\/|oauth2\/|account\/)/;
 const SAVE_LIST = /^\/1\.1\/(gamesaves|classes\/_GameSave)\/?$/;
 const SAVE_WRITE = /^\/1\.1\/(gamesaves|classes\/_GameSave)(\/[^/]*)?$/;
 
+const TRACE_MAX_BODY = 256 * 1024;
+
+async function readJsonCapped(
+	msg: Pick<Request, "headers" | "body"> | null,
+	max: number,
+): Promise<unknown> {
+	if (!msg) return null;
+	const raw = await readCapped(msg, max).catch(() => null);
+	if (!raw || !raw.byteLength) return null;
+	try {
+		return JSON.parse(new TextDecoder().decode(raw));
+	} catch {
+		return null;
+	}
+}
+
+function safeDecodeQuery(search: string): string {
+	try {
+		return decodeURIComponent(search);
+	} catch {
+		return search;
+	}
+}
+
 /**
  * Keeps what the game asked and what it was told (`pnpm trace`), so that a sync that went wrong
  * can be read back. A file's key and an upload's token are credentials, so those are cut short.
@@ -67,8 +91,13 @@ async function trace(
 	answer: Response | null,
 	sent: Request | null,
 ): Promise<void> {
+	if (await overLimit(env, req, "log")) {
+		await answer?.body?.cancel().catch(() => {});
+		await sent?.body?.cancel().catch(() => {});
+		return;
+	}
 	const notes: string[] = [];
-	const body = (await answer?.json().catch(() => null)) as {
+	const body = (await readJsonCapped(answer, TRACE_MAX_BODY)) as {
 		results?: { gameFile?: { url?: unknown } }[];
 		code?: unknown;
 		error?: unknown;
@@ -83,10 +112,18 @@ async function trace(
 		);
 	}
 	// A save write: which fields, and which file it points at (ids are not secrets; keys and tokens are).
-	const wrote = (await sent?.json().catch(() => null)) as Record<
+	let wrote: Record<
 		string,
 		{ __type?: unknown; className?: unknown; objectId?: unknown } | undefined
-	> | null;
+	> | null = null;
+	if (status === 413) {
+		await sent?.body?.cancel().catch(() => {});
+	} else {
+		wrote = (await readJsonCapped(sent, TRACE_MAX_BODY)) as Record<
+			string,
+			{ __type?: unknown; className?: unknown; objectId?: unknown } | undefined
+		> | null;
+	}
 	if (wrote && typeof wrote === "object") {
 		const f = wrote.gameFile;
 		notes.push(
@@ -94,7 +131,6 @@ async function trace(
 		);
 	}
 	const note = notes.join(" | ").slice(0, 300);
-	if (await overLimit(env, req, "log")) return;
 	const path = url.pathname.replace(
 		/^\/(f|_upload)\/.*?([^/]{0,6})(\/[^/]*)?$/,
 		"/$1/…$2$3",
@@ -107,7 +143,7 @@ async function trace(
 			req.method,
 			(req.headers.get(ORIGINAL_HOST) ?? url.hostname).slice(0, 100),
 			path.slice(0, 200),
-			decodeURIComponent(url.search).slice(0, 300),
+			safeDecodeQuery(url.search).slice(0, 300),
 			status,
 			note,
 			(req.headers.get("user-agent") ?? "").slice(0, 120),
